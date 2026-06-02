@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -18,13 +20,28 @@ import (
 	"github.com/nagae-memooff/config"
 )
 
-const defaultUsageURL = "https://chatgpt.com/backend-api/wham/usage"
-
 type AppConfig struct {
-	CodexDir   string
-	UsageURL   string
-	TimeZone   string
-	ConfigFile string
+	CodexDir              string
+	UsageURL              string
+	TimeZone              string
+	ConfigFile            string
+	PingLogFile           string
+	PingTailLines         int
+	PingRepeat            int
+	PingDockerImage       string
+	PingCodexMount        string
+	PingModel             string
+	PingReasoningEffort   string
+	PingPromptTemplate    string
+	PingAutoMaxIterations int
+}
+
+type UsageSnapshot struct {
+	Raw       map[string]interface{}
+	FiveHour  *LimitEntry
+	Weekly    *LimitEntry
+	AuthPath  string
+	AccountID string
 }
 
 type LimitEntry struct {
@@ -34,106 +51,464 @@ type LimitEntry struct {
 	WindowSeconds *float64
 }
 
+type UsageRateLimitedError struct {
+	StatusCode int
+	Body       string
+}
+
+func (e *UsageRateLimitedError) Error() string {
+	return fmt.Sprintf("usage endpoint temporarily returned HTTP %d, likely rate limited", e.StatusCode)
+}
+
+type UsageHTTPError struct {
+	StatusCode int
+	Message    string
+	Body       string
+}
+
+func (e *UsageHTTPError) Error() string {
+	if e.Body == "" {
+		return fmt.Sprintf("usage endpoint returned HTTP %d: %s", e.StatusCode, e.Message)
+	}
+	return fmt.Sprintf("usage endpoint returned HTTP %d: %s: %s", e.StatusCode, e.Message, e.Body)
+}
+
 func main() {
+	log.SetFlags(0)
+	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+}
+
+func run(args []string, stdout, stderr io.Writer) int {
 	var configFile string
 	var rawJSON bool
 
-	flag.StringVar(&configFile, "config", "codex_usage.cfg", "config file path")
-	flag.BoolVar(&rawJSON, "raw-json", false, "print raw usage JSON for debugging")
-	flag.Parse()
+	fs := flag.NewFlagSet("codex_ping", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.StringVar(&configFile, "config", "", "config file path")
+	fs.BoolVar(&rawJSON, "raw-json", false, "print raw usage JSON for debugging")
+
+	if err := fs.Parse(normalizeCommandArgs(args)); err != nil {
+		return 2
+	}
+
+	command := fs.Arg(0)
+	if command == "" || command == "help" || command == "-h" || command == "--help" {
+		printUsage(stderr)
+		if command == "" {
+			return 2
+		}
+		return 0
+	}
 
 	appCfg, err := loadAppConfig(configFile)
 	if err != nil {
-		log.Fatalf("load config failed: %v", err)
+		fmt.Fprintf(stderr, "load config failed: %v\n", err)
+		return 1
 	}
 
 	loc, err := loadLocation(appCfg.TimeZone)
 	if err != nil {
-		log.Fatalf("load time zone failed: %v", err)
+		fmt.Fprintf(stderr, "load time zone failed: %v\n", err)
+		return 1
 	}
 
+	switch command {
+	case "check":
+		snapshot, err := checkUsage(appCfg, loc)
+		if err != nil {
+			if isUsageRateLimited(err) {
+				fmt.Fprintf(stderr, "check usage skipped: %v. 请稍后再试，或降低 check / ping_auto 的调用频率。\n", err)
+				return 0
+			}
+			fmt.Fprintf(stderr, "check usage failed: %v\n", err)
+			return 1
+		}
+		printUsageSnapshot(stdout, snapshot, loc, rawJSON)
+	case "ping_once":
+		if err := pingOnce(appCfg, stdout); err != nil {
+			fmt.Fprintf(stderr, "ping_once failed: %v\n", err)
+			return 1
+		}
+	case "ping_auto":
+		if err := pingAuto(appCfg, loc, rawJSON, stdout); err != nil {
+			if isUsageTerminalError(err) {
+				fmt.Fprintf(stderr, "ping_auto stopped: %v. 已终止后续行为，不再重试 usage，也不会继续触发 ping_once。\n", err)
+				return 0
+			}
+			fmt.Fprintf(stderr, "ping_auto failed: %v\n", err)
+			return 1
+		}
+	default:
+		fmt.Fprintf(stderr, "unknown command: %s\n\n", command)
+		printUsage(stderr)
+		return 2
+	}
+
+	return 0
+}
+
+func printUsage(w io.Writer) {
+	fmt.Fprintln(w, "用法: codex_ping [--config codex_usage.cfg] [--raw-json] <check|ping_once|ping_auto>")
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "命令:")
+	fmt.Fprintln(w, "  check      查询并打印 5 小时额度和每周额度")
+	fmt.Fprintln(w, "  ping_once  执行一次 Codex ping")
+	fmt.Fprintln(w, "  ping_auto  按额度状态自动执行 Codex ping")
+}
+
+func normalizeCommandArgs(args []string) []string {
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--config" || arg == "-config" {
+			i++
+			continue
+		}
+		if strings.HasPrefix(arg, "--config=") || strings.HasPrefix(arg, "-config=") {
+			continue
+		}
+		if isCommandArg(arg) {
+			normalized := append([]string{}, args[:i]...)
+			normalized = append(normalized, args[i+1:]...)
+			normalized = append(normalized, arg)
+			return normalized
+		}
+	}
+	return args
+}
+
+func isCommandArg(arg string) bool {
+	switch arg {
+	case "check", "ping_once", "ping_auto", "help", "-h", "--help":
+		return true
+	default:
+		return false
+	}
+}
+
+func checkUsage(appCfg AppConfig, loc *time.Location) (*UsageSnapshot, error) {
 	authPath := filepath.Join(appCfg.CodexDir, "auth.json")
 	accessToken, accountID, err := loadAuth(authPath)
 	if err != nil {
-		log.Fatalf("load auth failed: %v", err)
+		return nil, err
 	}
 
 	if strings.HasPrefix(accessToken, "sess-") {
-		log.Fatalf("invalid token type: got sess-* token, expected JWT access_token from tokens.access_token")
+		return nil, fmt.Errorf("invalid token type: got sess-* token, expected JWT access_token from tokens.access_token")
 	}
 
 	if exp, ok := decodeJWTExp(accessToken); ok {
 		if time.Now().After(exp) {
-			log.Fatalf("access_token expired at %s", exp.In(loc).Format("2006-01-02 15:04:05 MST"))
+			return nil, fmt.Errorf("access_token expired at %s", exp.In(loc).Format("2006-01-02 15:04:05 MST"))
 		}
 	}
 
 	usage, err := fetchUsage(appCfg.UsageURL, accessToken, accountID)
 	if err != nil {
-		log.Fatalf("fetch usage failed: %v", err)
+		return nil, fmt.Errorf("fetch usage failed for auth_path=%s account_id=%s: %w", authPath, maskAccountID(accountID), err)
 	}
 
-	if rawJSON {
-		b, _ := json.MarshalIndent(usage, "", "  ")
-		fmt.Println(string(b))
-		fmt.Println()
-	}
+	fiveHour, weekly := parseUsageLimits(usage)
 
+	return &UsageSnapshot{
+		Raw:       usage,
+		FiveHour:  fiveHour,
+		Weekly:    weekly,
+		AuthPath:  authPath,
+		AccountID: accountID,
+	}, nil
+}
+
+func isUsageRateLimited(err error) bool {
+	var rateLimited *UsageRateLimitedError
+	return errors.As(err, &rateLimited)
+}
+
+func isUsageTerminalError(err error) bool {
+	if isUsageRateLimited(err) {
+		return true
+	}
+	var httpErr *UsageHTTPError
+	if !errors.As(err, &httpErr) {
+		return false
+	}
+	return httpErr.StatusCode == http.StatusUnauthorized || httpErr.StatusCode == http.StatusForbidden
+}
+
+func parseUsageLimits(usage map[string]interface{}) (*LimitEntry, *LimitEntry) {
 	rateLimits := firstMap(usage, "rate_limit", "rate_limits")
 	if rateLimits == nil {
 		// 保底：如果接口返回结构变成顶层就是 limit 数据，也尝试按顶层解析一次。
 		rateLimits = usage
 	}
+	return parseRateLimits(rateLimits)
+}
 
-	fiveHour, weekly := parseRateLimits(rateLimits)
+func printUsageSnapshot(w io.Writer, snapshot *UsageSnapshot, loc *time.Location, rawJSON bool) {
+	if rawJSON {
+		b, _ := json.MarshalIndent(snapshot.Raw, "", "  ")
+		fmt.Fprintln(w, string(b))
+		fmt.Fprintln(w)
+	}
 
-	fmt.Printf("auth_path: %s\n", authPath)
-	fmt.Printf("account_id: %s\n", maskAccountID(accountID))
-	fmt.Println()
+	fmt.Fprintf(w, "auth_path: %s\n", snapshot.AuthPath)
+	fmt.Fprintf(w, "account_id: %s\n", maskAccountID(snapshot.AccountID))
+	fmt.Fprintln(w)
 
-	printLimit("5小时额度", fiveHour, loc)
-	printLimit("每周额度", weekly, loc)
+	printLimit(w, "5小时额度", snapshot.FiveHour, loc)
+	printLimit(w, "每周额度", snapshot.Weekly, loc)
+}
+
+func pingOnce(appCfg AppConfig, stdout io.Writer) error {
+	if appCfg.PingRepeat <= 0 {
+		return fmt.Errorf("ping_repeat must be greater than 0")
+	}
+	if strings.TrimSpace(appCfg.PingDockerImage) == "" {
+		return fmt.Errorf("ping_docker_image is empty")
+	}
+	if strings.TrimSpace(appCfg.PingLogFile) == "" {
+		return fmt.Errorf("ping_log_file is empty")
+	}
+
+	lastOutput, err := tailLastLines(appCfg.PingLogFile, appCfg.PingTailLines)
+	if err != nil {
+		return err
+	}
+	prompt := strings.ReplaceAll(appCfg.PingPromptTemplate, "{{LAST_OUTPUT}}", lastOutput)
+
+	if err := os.MkdirAll(filepath.Dir(appCfg.PingLogFile), 0755); err != nil {
+		return err
+	}
+
+	logFile, err := os.OpenFile(appCfg.PingLogFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+	if err != nil {
+		return err
+	}
+	defer logFile.Close()
+
+	fmt.Fprintln(logFile, time.Now().Format(time.RFC3339))
+
+	for i := 1; i <= appCfg.PingRepeat; i++ {
+		fmt.Fprintf(stdout, "ping_once: run %d/%d\n", i, appCfg.PingRepeat)
+		cmd := buildPingCommand(appCfg, prompt)
+		cmd.Stdout = logFile
+		cmd.Stderr = logFile
+		if err := cmd.Run(); err != nil {
+			return fmt.Errorf("run %d/%d failed: %w", i, appCfg.PingRepeat, err)
+		}
+	}
+
+	fmt.Fprintf(stdout, "ping_once: done, log_file=%s\n", appCfg.PingLogFile)
+	return nil
+}
+
+func buildPingCommand(appCfg AppConfig, prompt string) *exec.Cmd {
+	args := []string{"run", "--rm"}
+	if strings.TrimSpace(appCfg.PingCodexMount) != "" {
+		args = append(args, "-v", appCfg.PingCodexMount)
+	}
+	args = append(args,
+		"--security-opt", "seccomp=unconfined",
+		appCfg.PingDockerImage,
+		"bash", "-l", "-c",
+		buildCodexShellScript(appCfg),
+		"codex-ping",
+		prompt,
+	)
+	return exec.Command("docker", args...)
+}
+
+func buildCodexShellScript(appCfg AppConfig) string {
+	modelConfig := fmt.Sprintf(`model = "%s"`, appCfg.PingModel)
+	effortConfig := fmt.Sprintf(`model_reasoning_effort = "%s"`, appCfg.PingReasoningEffort)
+	return "codex -c " + shellQuote(modelConfig) +
+		" -c " + shellQuote(effortConfig) +
+		` exec --skip-git-repo-check "$1"`
+}
+
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'"
+}
+
+func pingAuto(appCfg AppConfig, loc *time.Location, rawJSON bool, stdout io.Writer) error {
+	for iteration := 1; ; iteration++ {
+		if appCfg.PingAutoMaxIterations > 0 && iteration > appCfg.PingAutoMaxIterations {
+			return fmt.Errorf("ping_auto exceeded ping_auto_max_iterations=%d", appCfg.PingAutoMaxIterations)
+		}
+
+		fmt.Fprintf(stdout, "ping_auto: ping %d\n", iteration)
+		if err := pingOnce(appCfg, stdout); err != nil {
+			return err
+		}
+
+		snapshot, err := checkUsage(appCfg, loc)
+		if err != nil {
+			return err
+		}
+
+		needToPing, resetMinutes, err := needToPing(snapshot.FiveHour, time.Now())
+		if err != nil {
+			return err
+		}
+
+		fmt.Fprintf(stdout, "ping_auto: check after ping %d, remaining_percent=%s, reset_after_minutes=%d, need_to_ping=%v\n",
+			iteration,
+			formatPercent(snapshot.FiveHour.PercentLeft),
+			resetMinutes,
+			needToPing,
+		)
+
+		if !needToPing {
+			fmt.Fprintln(stdout)
+			printUsageSnapshot(stdout, snapshot, loc, rawJSON)
+			return nil
+		}
+	}
+}
+
+func needToPing(fiveHour *LimitEntry, now time.Time) (bool, int, error) {
+	if fiveHour == nil {
+		return false, 0, fmt.Errorf("missing five hour rate limit")
+	}
+	if fiveHour.PercentLeft == nil {
+		return false, 0, fmt.Errorf("missing five hour remaining_percent")
+	}
+	if fiveHour.ResetAt == nil {
+		return false, 0, fmt.Errorf("missing five hour reset_at")
+	}
+
+	resetMinutes := int(fiveHour.ResetAt.Sub(now) / time.Minute)
+	remaining := *fiveHour.PercentLeft
+
+	if remaining >= 99 && (resetMinutes == 300 || resetMinutes == 299) {
+		return true, resetMinutes, nil
+	}
+	return false, resetMinutes, nil
+}
+
+func tailLastLines(path string, maxLines int) (string, error) {
+	if maxLines <= 0 {
+		return "", nil
+	}
+
+	b, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "", nil
+		}
+		return "", err
+	}
+
+	text := strings.TrimRight(string(b), "\n")
+	if text == "" {
+		return "", nil
+	}
+
+	lines := strings.Split(text, "\n")
+	if len(lines) > maxLines {
+		lines = lines[len(lines)-maxLines:]
+	}
+	return strings.Join(lines, "\n"), nil
 }
 
 func loadAppConfig(configFile string) (AppConfig, error) {
-	home, _ := os.UserHomeDir()
-
-	cfg := AppConfig{
-		CodexDir:   filepath.Join(home, ".codex"),
-		UsageURL:   defaultUsageURL,
-		TimeZone:   "Local",
-		ConfigFile: configFile,
-	}
-
-	if configFile == "" {
-		return cfg, nil
-	}
-
-	_, statErr := os.Stat(configFile)
+	resolvedConfigFile, statErr := resolveConfigFile(configFile)
 	if statErr != nil {
-		// 默认配置文件不存在时，不报错，直接走 ~/.codex。
-		// 如果用户显式指定了别的配置文件，则报错。
-		if os.IsNotExist(statErr) && configFile == "codex_usage.cfg" {
-			return cfg, nil
-		}
-		return cfg, statErr
+		return AppConfig{ConfigFile: configFile}, statErr
 	}
+	cfg := AppConfig{ConfigFile: resolvedConfigFile}
 
-	if err := config.Parse(configFile); err != nil {
+	if err := config.Parse(resolvedConfigFile); err != nil {
 		return cfg, err
 	}
 
-	if v := cleanConfigString(config.Get("codex_dir")); v != "" {
-		cfg.CodexDir = expandPath(v)
+	var err error
+	if cfg.CodexDir, err = requiredConfigString("codex_dir", expandPath); err != nil {
+		return cfg, err
 	}
-	if v := cleanConfigString(config.Get("chatgpt_url")); v != "" {
-		cfg.UsageURL = v
+	if cfg.UsageURL, err = requiredConfigString("chatgpt_url", nil); err != nil {
+		return cfg, err
 	}
-	if v := cleanConfigString(config.Get("time_zone")); v != "" {
-		cfg.TimeZone = v
+	if cfg.TimeZone, err = requiredConfigString("time_zone", nil); err != nil {
+		return cfg, err
+	}
+	if cfg.PingLogFile, err = requiredConfigString("ping_log_file", expandPath); err != nil {
+		return cfg, err
+	}
+	if cfg.PingTailLines, err = requiredConfigInt("ping_tail_lines"); err != nil {
+		return cfg, err
+	}
+	if cfg.PingRepeat, err = requiredConfigInt("ping_repeat"); err != nil {
+		return cfg, err
+	}
+	if cfg.PingDockerImage, err = requiredConfigString("ping_docker_image", nil); err != nil {
+		return cfg, err
+	}
+	if cfg.PingCodexMount, err = requiredConfigString("ping_codex_mount", expandMount); err != nil {
+		return cfg, err
+	}
+	if cfg.PingModel, err = requiredConfigString("ping_model", nil); err != nil {
+		return cfg, err
+	}
+	if cfg.PingReasoningEffort, err = requiredConfigString("ping_reasoning_effort", nil); err != nil {
+		return cfg, err
+	}
+	if cfg.PingPromptTemplate, err = requiredConfigString("ping_prompt_template", unescapeConfigString); err != nil {
+		return cfg, err
+	}
+	if cfg.PingAutoMaxIterations, err = requiredConfigInt("ping_auto_max_iterations"); err != nil {
+		return cfg, err
 	}
 
 	return cfg, nil
+}
+
+func resolveConfigFile(configFile string) (string, error) {
+	if configFile != "" {
+		_, err := os.Stat(configFile)
+		return configFile, err
+	}
+
+	const defaultConfigFile = "codex_usage.cfg"
+	candidates := []string{defaultConfigFile}
+	if exe, err := os.Executable(); err == nil {
+		candidates = append(candidates, filepath.Join(filepath.Dir(exe), defaultConfigFile))
+	}
+
+	var lastErr error
+	for _, candidate := range candidates {
+		if _, err := os.Stat(candidate); err == nil {
+			return candidate, nil
+		} else {
+			lastErr = err
+		}
+	}
+	if lastErr == nil {
+		lastErr = os.ErrNotExist
+	}
+	return defaultConfigFile, lastErr
+}
+
+func requiredConfigString(key string, transform func(string) string) (string, error) {
+	value := cleanConfigString(config.Get(key))
+	if value == "" {
+		return "", fmt.Errorf("missing required config key %q", key)
+	}
+	if transform != nil {
+		value = transform(value)
+	}
+	return value, nil
+}
+
+func requiredConfigInt(key string) (int, error) {
+	raw := cleanConfigString(config.Get(key))
+	if raw == "" {
+		return 0, fmt.Errorf("missing required config key %q", key)
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil {
+		return 0, fmt.Errorf("invalid integer config key %q: %w", key, err)
+	}
+	return n, nil
 }
 
 func cleanConfigString(s string) string {
@@ -147,6 +522,22 @@ func cleanConfigString(s string) string {
 		}
 	}
 	return s
+}
+
+func unescapeConfigString(s string) string {
+	quoted := `"` + strings.ReplaceAll(s, `"`, `\"`) + `"`
+	if unescaped, err := strconv.Unquote(quoted); err == nil {
+		return unescaped
+	}
+	return s
+}
+
+func expandMount(mount string) string {
+	parts := strings.SplitN(mount, ":", 2)
+	if len(parts) != 2 {
+		return expandPath(mount)
+	}
+	return expandPath(parts[0]) + ":" + parts[1]
 }
 
 func expandPath(path string) string {
@@ -205,19 +596,28 @@ func loadAuth(authPath string) (accessToken string, accountID string, err error)
 }
 
 func fetchUsage(url, accessToken, accountID string) (map[string]interface{}, error) {
+	client := &http.Client{Timeout: 60 * time.Second}
 	req, err := http.NewRequest(http.MethodGet, url, nil)
 	if err != nil {
 		return nil, err
 	}
 
 	req.Header.Set("Authorization", "Bearer "+accessToken)
-	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Accept", "application/json, text/plain, */*")
+	req.Header.Set("Accept-Language", "en-US,en;q=0.9")
+	req.Header.Set("Cache-Control", "no-cache")
 	req.Header.Set("ChatGPT-Account-Id", accountID)
+	req.Header.Set("OAI-Language", "en-US")
 	req.Header.Set("Origin", "https://chatgpt.com")
+	req.Header.Set("Pragma", "no-cache")
 	req.Header.Set("Referer", "https://chatgpt.com/")
-	req.Header.Set("User-Agent", "Mozilla/5.0")
-
-	client := &http.Client{Timeout: 60 * time.Second}
+	req.Header.Set("Sec-CH-UA", `"Chromium";v="125", "Not.A/Brand";v="24"`)
+	req.Header.Set("Sec-CH-UA-Mobile", "?0")
+	req.Header.Set("Sec-CH-UA-Platform", `"Linux"`)
+	req.Header.Set("Sec-Fetch-Dest", "empty")
+	req.Header.Set("Sec-Fetch-Mode", "cors")
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	req.Header.Set("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36")
 
 	resp, err := client.Do(req)
 	if err != nil {
@@ -228,13 +628,25 @@ func fetchUsage(url, accessToken, accountID string) (map[string]interface{}, err
 	body, _ := io.ReadAll(resp.Body)
 
 	if resp.StatusCode == http.StatusUnauthorized {
-		return nil, fmt.Errorf("HTTP 401: access_token expired or invalid")
+		return nil, &UsageHTTPError{
+			StatusCode: resp.StatusCode,
+			Message:    "access_token expired or invalid",
+			Body:       truncateResponseBody(body),
+		}
 	}
 	if resp.StatusCode == http.StatusForbidden {
-		return nil, fmt.Errorf("HTTP 403: account cannot access this endpoint or is forbidden")
+		bodyText := truncateResponseBody(body)
+		if looksLikeHTML(bodyText) {
+			return nil, &UsageRateLimitedError{StatusCode: resp.StatusCode, Body: bodyText}
+		}
+		return nil, &UsageHTTPError{
+			StatusCode: resp.StatusCode,
+			Message:    "account cannot access this endpoint or is forbidden",
+			Body:       bodyText,
+		}
 	}
 	if resp.StatusCode >= 400 {
-		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, truncateResponseBody(body))
 	}
 
 	data, err := decodeJSONObject(body)
@@ -243,6 +655,23 @@ func fetchUsage(url, accessToken, accountID string) (map[string]interface{}, err
 	}
 
 	return data, nil
+}
+
+func looksLikeHTML(text string) bool {
+	text = strings.TrimSpace(strings.ToLower(text))
+	return strings.HasPrefix(text, "<html") || strings.Contains(text, "<!doctype html")
+}
+
+func truncateResponseBody(body []byte) string {
+	text := strings.TrimSpace(string(body))
+	if text == "" {
+		return "<empty response body>"
+	}
+	const maxLen = 500
+	if len(text) > maxLen {
+		return text[:maxLen] + "...<truncated>"
+	}
+	return text
 }
 
 func decodeJSONObject(b []byte) (map[string]interface{}, error) {
@@ -389,16 +818,16 @@ func inferLimitName(windowSeconds float64) string {
 	return ""
 }
 
-func printLimit(label string, entry *LimitEntry, loc *time.Location) {
+func printLimit(w io.Writer, label string, entry *LimitEntry, loc *time.Location) {
 	if entry == nil {
-		fmt.Printf("%s: 未解析到\n", label)
+		fmt.Fprintf(w, "%s: 未解析到\n", label)
 		return
 	}
 
-	fmt.Printf("%s:\n", label)
-	fmt.Printf("  remaining_percent: %s\n", formatPercent(entry.PercentLeft))
-	fmt.Printf("  reset_at:          %s\n", formatTime(entry.ResetAt, loc))
-	fmt.Printf("  window:            %s\n", formatWindow(entry.WindowSeconds))
+	fmt.Fprintf(w, "%s:\n", label)
+	fmt.Fprintf(w, "  remaining_percent: %s\n", formatPercent(entry.PercentLeft))
+	fmt.Fprintf(w, "  reset_at:          %s\n", formatTime(entry.ResetAt, loc))
+	fmt.Fprintf(w, "  window:            %s\n", formatWindow(entry.WindowSeconds))
 }
 
 func formatPercent(p *float64) string {
