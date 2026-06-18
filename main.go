@@ -32,6 +32,7 @@ type AppConfig struct {
 	PingCodexMount        string
 	PingModel             string
 	PingReasoningEffort   string
+	PingExecArgs          string
 	PingPromptTemplate    string
 	PingAutoMaxIterations int
 }
@@ -320,9 +321,13 @@ func buildPingCommand(appCfg AppConfig, prompt string) *exec.Cmd {
 func buildCodexShellScript(appCfg AppConfig) string {
 	modelConfig := fmt.Sprintf(`model = "%s"`, appCfg.PingModel)
 	effortConfig := fmt.Sprintf(`model_reasoning_effort = "%s"`, appCfg.PingReasoningEffort)
-	return "codex -c " + shellQuote(modelConfig) +
+	script := "codex -c " + shellQuote(modelConfig) +
 		" -c " + shellQuote(effortConfig) +
-		` exec --skip-git-repo-check "$1"`
+		" exec"
+	if execArgs := strings.TrimSpace(appCfg.PingExecArgs); execArgs != "" {
+		script += " " + execArgs
+	}
+	return script + ` "$1"`
 }
 
 func shellQuote(s string) string {
@@ -452,6 +457,10 @@ func loadAppConfig(configFile string) (AppConfig, error) {
 	if cfg.PingReasoningEffort, err = requiredConfigString("ping_reasoning_effort", nil); err != nil {
 		return cfg, err
 	}
+	cfg.PingExecArgs = optionalConfigString("ping_exec_args", "--skip-git-repo-check")
+	if strings.ContainsAny(cfg.PingExecArgs, "\r\n") {
+		return cfg, fmt.Errorf("config key %q must be a single-line string", "ping_exec_args")
+	}
 	if cfg.PingPromptTemplate, err = requiredConfigString("ping_prompt_template", unescapeConfigString); err != nil {
 		return cfg, err
 	}
@@ -497,6 +506,18 @@ func requiredConfigString(key string, transform func(string) string) (string, er
 		value = transform(value)
 	}
 	return value, nil
+}
+
+func optionalConfigString(key, defaultValue string) string {
+	model := config.GetModel()
+	if model == nil {
+		return defaultValue
+	}
+	raw, ok := (*model)[key]
+	if !ok {
+		return defaultValue
+	}
+	return cleanConfigString(raw)
 }
 
 func requiredConfigInt(key string) (int, error) {

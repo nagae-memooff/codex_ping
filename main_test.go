@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nagae-memooff/config"
 )
 
 func TestNeedToPing(t *testing.T) {
@@ -185,6 +187,7 @@ func TestBuildPingCommand(t *testing.T) {
 		PingCodexMount:      "/host/codex:/root/.codex",
 		PingModel:           "gpt-5.5",
 		PingReasoningEffort: "high",
+		PingExecArgs:        "--skip-git-repo-check --ignore-user-config",
 	}
 
 	cmd := buildPingCommand(cfg, "prompt text")
@@ -195,7 +198,7 @@ func TestBuildPingCommand(t *testing.T) {
 		"--security-opt", "seccomp=unconfined",
 		"codex-ping",
 		"bash", "-l", "-c",
-		`codex -c 'model = "gpt-5.5"' -c 'model_reasoning_effort = "high"' exec --skip-git-repo-check "$1"`,
+		`codex -c 'model = "gpt-5.5"' -c 'model_reasoning_effort = "high"' exec --skip-git-repo-check --ignore-user-config "$1"`,
 		"codex-ping",
 		"prompt text",
 	}
@@ -203,6 +206,33 @@ func TestBuildPingCommand(t *testing.T) {
 	got := cmd.Args
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("command args mismatch\ngot:  %#v\nwant: %#v", got, want)
+	}
+}
+
+func TestBuildCodexShellScriptWithoutExecArgs(t *testing.T) {
+	cfg := AppConfig{
+		PingModel:           "gpt-test",
+		PingReasoningEffort: "low",
+	}
+
+	got := buildCodexShellScript(cfg)
+	want := `codex -c 'model = "gpt-test"' -c 'model_reasoning_effort = "low"' exec "$1"`
+	if got != want {
+		t.Fatalf("buildCodexShellScript = %q, want %q", got, want)
+	}
+}
+
+func TestOptionalConfigString(t *testing.T) {
+	key := "test_optional_config_string"
+	delete(*config.GetModel(), key)
+
+	if got := optionalConfigString(key, "default-value"); got != "default-value" {
+		t.Fatalf("missing optional config = %q, want default value", got)
+	}
+
+	config.Set(key, "")
+	if got := optionalConfigString(key, "default-value"); got != "" {
+		t.Fatalf("empty optional config = %q, want empty string", got)
 	}
 }
 
@@ -219,6 +249,7 @@ ping_docker_image="custom-codex-ping"
 ping_codex_mount="~/codex:/root/.codex"
 ping_model="gpt-test"
 ping_reasoning_effort="low"
+ping_exec_args="--skip-git-repo-check --ignore-user-config"
 ping_prompt_template="hello\n{{LAST_OUTPUT}}\n"
 ping_auto_max_iterations=9
 `
@@ -240,7 +271,7 @@ ping_auto_max_iterations=9
 	if cfg.PingTailLines != 7 || cfg.PingRepeat != 2 || cfg.PingAutoMaxIterations != 9 {
 		t.Fatalf("integer config mismatch: %#v", cfg)
 	}
-	if cfg.PingDockerImage != "custom-codex-ping" || cfg.PingModel != "gpt-test" || cfg.PingReasoningEffort != "low" {
+	if cfg.PingDockerImage != "custom-codex-ping" || cfg.PingModel != "gpt-test" || cfg.PingReasoningEffort != "low" || cfg.PingExecArgs != "--skip-git-repo-check --ignore-user-config" {
 		t.Fatalf("string config mismatch: %#v", cfg)
 	}
 	if !strings.Contains(cfg.PingPromptTemplate, "\n{{LAST_OUTPUT}}\n") {
